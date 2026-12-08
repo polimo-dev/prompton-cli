@@ -103,7 +103,7 @@ func (e *Error) Hint() string {
 			}
 		}
 	}
-	for _, key := range []string{"available_prompts", "available_revisions", "available_environments"} {
+	for _, key := range []string{"available_prompts", "available_revisions", "available_environments", "contracts"} {
 		raw, ok := e.Details[key]
 		if !ok {
 			continue

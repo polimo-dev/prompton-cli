@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -566,7 +567,7 @@ const deploymentJSON = `{"id":"0192d","revision":"v2026.09.30-3","environment":"
 
 func TestListDeploymentsLive(t *testing.T) {
 	s := newStub(t, 200, `{"deployments":[`+deploymentJSON+`]}`)
-	got, err := s.client("tok").ListDeployments(ctx(), "personal", "helpdesk", "support_reply", "")
+	list, err := s.client("tok").ListDeployments(ctx(), "personal", "helpdesk", "support_reply", "", 0)
 	if err != nil {
 		t.Fatalf("ListDeployments: %v", err)
 	}
@@ -574,6 +575,7 @@ func TestListDeploymentsLive(t *testing.T) {
 	if c.Query != "" {
 		t.Errorf("without --environment there must be no query string, got %q", c.Query)
 	}
+	got := list.Deployments
 	if len(got) != 1 || got[0].Revision != "v2026.09.30-3" || got[0].PromptVersion != 2 {
 		t.Errorf("deployments = %+v", got)
 	}
@@ -584,11 +586,79 @@ func TestListDeploymentsLive(t *testing.T) {
 
 func TestListDeploymentsHistoryPassesEnvironment(t *testing.T) {
 	s := newStub(t, 200, `{"deployments":[]}`)
-	if _, err := s.client("tok").ListDeployments(ctx(), "personal", "helpdesk", "uc", "staging"); err != nil {
+	if _, err := s.client("tok").ListDeployments(ctx(), "personal", "helpdesk", "uc", "staging", 0); err != nil {
 		t.Fatalf("ListDeployments: %v", err)
 	}
 	if q := s.only().Query; q != "environment=staging" {
 		t.Errorf("query = %q, want environment=staging", q)
+	}
+}
+
+func TestListDeploymentsParsesContractsAndFilters(t *testing.T) {
+	s := newStub(t, 200, `{"contracts":[{"version":1,"retired_at":"2026-12-08T09:00:00Z"},{"version":2,"retired_at":null}],
+	  "deployments":[{"revision":"v2026.12.08-1","contract":2,"environment":"production"}]}`)
+	got, err := s.client("tok").ListDeployments(ctx(), "personal", "helpdesk", "uc", "staging", 2)
+	if err != nil {
+		t.Fatalf("ListDeployments: %v", err)
+	}
+	if q := s.only().Query; q != "contract=2&environment=staging" {
+		t.Errorf("query = %q", q)
+	}
+	if len(got.Contracts) != 2 || got.Contracts[0].RetiredAt == nil || got.Contracts[1].RetiredAt != nil {
+		t.Errorf("contracts = %+v", got.Contracts)
+	}
+	if len(got.Deployments) != 1 || got.Deployments[0].Contract != 2 {
+		t.Errorf("deployments = %+v", got.Deployments)
+	}
+}
+
+func TestCreateDeploymentContractFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  api.CreateDeploymentRequest
+		want map[string]any
+	}{
+		{"default", api.CreateDeploymentRequest{Model: "m"}, map[string]any{"model": "m"}},
+		{"contract", api.CreateDeploymentRequest{Model: "m", Contract: 2}, map[string]any{"model": "m", "contract": float64(2)}},
+		{"new", api.CreateDeploymentRequest{Model: "m", NewContract: true}, map[string]any{"model": "m", "new_contract": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStub(t, 201, deploymentJSON)
+			if _, err := s.client("tok").CreateDeployment(ctx(), "personal", "helpdesk", "uc", tc.req); err != nil {
+				t.Fatalf("CreateDeployment: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(s.only().Body), &body); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(body, tc.want) {
+				t.Errorf("body = %v, want %v", body, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetireAndReactivateContract(t *testing.T) {
+	const base = "/api/v1/orgs/personal/projects/helpdesk/prompts/support_reply/contracts/2/"
+
+	s := newStub(t, 200, `{"version":2,"retired_at":"2026-12-08T09:00:00Z"}`)
+	got, err := s.client("tok").RetireContract(ctx(), "personal", "helpdesk", "support_reply", 2)
+	if err != nil {
+		t.Fatalf("RetireContract: %v", err)
+	}
+	s.expect(http.MethodPost, base+"retire")
+	if got.Version != 2 || got.RetiredAt == nil {
+		t.Errorf("contract = %+v", got)
+	}
+
+	s = newStub(t, 200, `{"version":2,"retired_at":null}`)
+	got, err = s.client("tok").ReactivateContract(ctx(), "personal", "helpdesk", "support_reply", 2)
+	if err != nil {
+		t.Fatalf("ReactivateContract: %v", err)
+	}
+	s.expect(http.MethodPost, base+"reactivate")
+	if got.Version != 2 || got.RetiredAt != nil {
+		t.Errorf("contract = %+v", got)
 	}
 }
 

@@ -23,6 +23,8 @@ func newDeployCommand(g *globals) *cobra.Command {
 		params          string
 		providerOptions string
 		version         string
+		contract        int
+		newContract     bool
 	)
 
 	cmd := &cobra.Command{
@@ -30,7 +32,13 @@ func newDeployCommand(g *globals) *cobra.Command {
 		Short: "Commit a deployment revision",
 		Long: `Commit a new revision: one model, its params, and one pinned prompt version.
 A revision is a pin, not a router — the moment it is committed it is the live
-configuration for that (prompt, environment).
+configuration for that (prompt, contract, environment).
+
+A contract is the shape of variables and response that released apps are written
+for. Without --contract the revision goes to contract 1. A contract that is live
+in production refuses a breaking change: pass --new-contract to deploy it as the
+next contract, which runs alongside the old one. Later changes to that contract
+need --contract N.
 
 --provider and --model identify the provider model to pin. The model is the
 provider-native name, for example "google/gemini-3.8-flash".
@@ -41,7 +49,8 @@ Omitting --version pins the latest committed prompt version.
 Use prompton promote to copy a readable source revision into another environment.`,
 		Example: "  " + meta.Name + " deploy support_reply --environment production \\\n" +
 			"      --provider openrouter --model google/gemini-3.8-flash --params '{\"temperature\":0.3}' \\\n" +
-			"      --version 1",
+			"      --version 1\n" +
+			"  " + meta.Name + " deploy support_reply --environment staging --model google/gemini-3.8-flash --new-contract",
 		Args: exactArgs(1, "<prompt>"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(model) == "" {
@@ -49,6 +58,12 @@ Use prompton promote to copy a readable source revision into another environment
 			}
 			if isUUID(model) {
 				return usagef("--model must be a provider-native model name, not a UUID")
+			}
+			if err := checkContractFlag(cmd, contract); err != nil {
+				return err
+			}
+			if newContract && cmd.Flags().Changed("contract") {
+				return usagef("--new-contract picks the next contract number; do not pass --contract with it")
 			}
 			client, _, err := g.client()
 			if err != nil {
@@ -88,6 +103,8 @@ Use prompton promote to copy a readable source revision into another environment
 				PromptVersion:   promptVersion,
 				Params:          paramsMap,
 				ProviderOptions: optionsMap,
+				Contract:        contract,
+				NewContract:     newContract,
 			}
 
 			deployment, err := client.CreateDeployment(cmd.Context(), org, project, prompt, req)
@@ -102,6 +119,7 @@ Use prompton promote to copy a readable source revision into another environment
 			p.Fields([][2]string{
 				{"Prompt", prompt},
 				{"Environment", deployment.Environment},
+				{"Contract", contractCell(deployment.Contract)},
 				{"Revision", deployment.Revision},
 				{"Provider", deployment.Provider},
 				{"Model", deployment.Model},
@@ -119,6 +137,8 @@ Use prompton promote to copy a readable source revision into another environment
 	cmd.Flags().StringVar(&params, "params", "", "JSON object of model params, layered over the prompt defaults")
 	cmd.Flags().StringVar(&providerOptions, "provider-options", "", "JSON object of provider options, layered over the model's")
 	cmd.Flags().StringVar(&version, "version", "", "prompt version to deploy: positive number or \"latest\" (server default: latest)")
+	cmd.Flags().IntVar(&contract, "contract", 0, "contract to deploy to (server default: 1)")
+	cmd.Flags().BoolVar(&newContract, "new-contract", false, "deploy as the next contract, alongside the existing ones")
 	return cmd
 }
 
@@ -131,15 +151,23 @@ func newDeploymentsCommand(g *globals) *cobra.Command {
 		RunE:    func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 
-	var environment string
+	var (
+		environment string
+		contract    int
+	)
 	list := &cobra.Command{
 		Use:   "list <prompt>",
 		Short: "Show what is live, or one environment's history",
-		Long: `Without --environment this lists the live revision of every environment: what
-is running right now. With --environment it lists every revision of that
-environment, newest first.`,
+		Long: `Without --environment this lists the live revision of every environment and
+active contract: what is running right now. With --environment it lists every
+revision of that environment, newest first. --contract narrows either form to
+one contract. Retired contracts are not served and are called out below the
+table.`,
 		Args: exactArgs(1, "<prompt>"),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := checkContractFlag(cmd, contract); err != nil {
+				return err
+			}
 			client, _, err := g.client()
 			if err != nil {
 				return err
@@ -148,19 +176,37 @@ environment, newest first.`,
 			if err != nil {
 				return err
 			}
-			deployments, err := client.ListDeployments(cmd.Context(), org, project, args[0], environment)
+			list, err := client.ListDeployments(cmd.Context(), org, project, args[0], environment, contract)
 			if err != nil {
 				return err
 			}
 			p := g.printer()
 			if g.asJSON {
-				return p.PrintJSON(map[string]any{"deployments": deployments})
+				return p.PrintJSON(list)
 			}
-			p.Table(deploymentHeaders(), deploymentRows(deployments))
+			contracts := list.Contracts
+			if environment != "" {
+				// History rows do not say whether their contract is retired.
+				live, err := client.ListDeployments(cmd.Context(), org, project, args[0], "", contract)
+				if err != nil {
+					return err
+				}
+				contracts = live.Contracts
+			}
+			retired := retiredContracts(contracts, contract)
+			p.Table(deploymentHeaders(), deploymentRows(list.Deployments, retired))
+			if len(retired) > 0 {
+				p.Info("")
+				p.Info("Retired contracts (not served):")
+				for _, c := range retired {
+					p.Info("  %s  retired %s", contractCell(c.Version), output.Date(output.Str(c.RetiredAt)))
+				}
+			}
 			return nil
 		},
 	}
 	list.Flags().StringVar(&environment, "environment", "", "show this environment's full history")
+	list.Flags().IntVar(&contract, "contract", 0, "show only this contract")
 
 	cmd.AddCommand(list)
 	return cmd
@@ -177,7 +223,7 @@ func newRollbackCommand(g *globals) *cobra.Command {
 		Short: "Re-commit a past revision",
 		Long: `Roll back by re-committing an earlier revision's pins. History is never
 rewound, so this produces a new revision label carrying the old
-configuration.`,
+configuration. The contract stays that of the restored revision.`,
 		Example: "  " + meta.Name + " rollback support_reply --environment production --revision v2026.09.30-2",
 		Args:    exactArgs(1, "<prompt>"),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -211,6 +257,7 @@ configuration.`,
 			p.Fields([][2]string{
 				{"Prompt", args[0]},
 				{"Environment", deployment.Environment},
+				{"Contract", contractCell(deployment.Contract)},
 				{"Revision", fmt.Sprintf("%s (restored from %s)", deployment.Revision, revision)},
 				{"Provider", deployment.Provider},
 				{"Model", deployment.Model},
@@ -237,7 +284,8 @@ func newPromoteCommand(g *globals) *cobra.Command {
 		Use:   "promote <prompt>",
 		Short: "Promote a source environment revision",
 		Long: `Promote commits a source environment's current revision into a target
-environment. It uses readable revision labels, never UUID aliases.`,
+environment. It uses readable revision labels, never UUID aliases. The
+contract is that of the source revision.`,
 		Example: "  " + meta.Name + " promote support_reply --environment production --source-environment staging --revision v2026.09.30-2",
 		Args:    exactArgs(1, "<prompt>"),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -281,6 +329,7 @@ environment. It uses readable revision labels, never UUID aliases.`,
 			p.Fields([][2]string{
 				{"Prompt", args[0]},
 				{"Environment", deployment.Environment},
+				{"Contract", contractCell(deployment.Contract)},
 				{"Revision", fmt.Sprintf("%s (promoted from %s %s)", deployment.Revision, sourceEnvironment, revision)},
 				{"Provider", deployment.Provider},
 				{"Model", deployment.Model},
@@ -297,14 +346,21 @@ environment. It uses readable revision labels, never UUID aliases.`,
 }
 
 func deploymentHeaders() []string {
-	return []string{"ENVIRONMENT", "REV", "PROVIDER", "MODEL", "PROMPT VERSION", "PARAMS", "CREATED"}
+	return []string{"ENVIRONMENT", "CONTRACT", "REV", "PROVIDER", "MODEL", "PROMPT VERSION", "PARAMS", "CREATED"}
 }
 
-func deploymentRows(deployments []api.Deployment) [][]string {
+func deploymentRows(deployments []api.Deployment, retired []api.ContractSummary) [][]string {
 	rows := make([][]string, 0, len(deployments))
 	for _, d := range deployments {
+		contract := contractCell(d.Contract)
+		for _, c := range retired {
+			if c.Version == d.Contract {
+				contract += " (retired)"
+			}
+		}
 		rows = append(rows, []string{
 			d.Environment,
+			contract,
 			d.Revision,
 			d.Provider,
 			d.Model,
@@ -314,6 +370,32 @@ func deploymentRows(deployments []api.Deployment) [][]string {
 		})
 	}
 	return rows
+}
+
+// retiredContracts picks the retired entries, narrowed to only when it is set.
+func retiredContracts(contracts []api.ContractSummary, only int) []api.ContractSummary {
+	var retired []api.ContractSummary
+	for _, c := range contracts {
+		if c.RetiredAt != nil && (only == 0 || c.Version == only) {
+			retired = append(retired, c)
+		}
+	}
+	return retired
+}
+
+func contractCell(n int) string {
+	if n == 0 {
+		return "-"
+	}
+	return "v" + output.Int(n)
+}
+
+// checkContractFlag rejects an explicit --contract that is not a positive number.
+func checkContractFlag(cmd *cobra.Command, n int) error {
+	if cmd.Flags().Changed("contract") && n < 1 {
+		return usagef("--contract must be a positive contract number")
+	}
+	return nil
 }
 
 func promptVersionCell(n int) string {

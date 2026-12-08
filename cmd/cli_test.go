@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -755,13 +756,16 @@ func TestPromptGetShowsPromptsAndDeployments(t *testing.T) {
 		  "variables":[{"name":"question","type":"string","required":true,"description":null}],
 		  "default_params":{"temperature":0.5},"tags":[],"created_at":"2026-09-01T10:00:00Z",
 		  "versions":[{"id":"v2","number":2,"message":"shorter","detected_variables":[],"created_at":""}],
-		  "deployments":[{"id":"d1","revision":"v2026.09.30-3","environment":"production","provider":"openrouter",
+		  "deployments":[{"id":"d1","revision":"v2026.09.30-3","contract":2,"environment":"production","provider":"openrouter",
 		    "model":"openai/gpt-4o-mini","prompt_version_number":2,"params":{"temperature":0.4},"provider_options":{},
 		    "created_at":"2026-09-02T11:00:00Z"}]}`)
 
 	got := h.run("prompt", "get", "support_reply")
 	if got.code != 0 {
 		t.Fatalf("exit = %d: %s", got.code, got.stderr)
+	}
+	if !regexp.MustCompile(`production\s+v2\s+v2026\.09\.30-3`).MatchString(got.stdout) {
+		t.Errorf("live deployment does not show its contract:\n%s", got.stdout)
 	}
 	for _, want := range []string{"support_reply", "Variables:", "question", "v2", "production", "openai/gpt-4o-mini"} {
 		if !strings.Contains(got.stdout, want) {
@@ -1196,7 +1200,118 @@ func TestDeployJSON(t *testing.T) {
 	}
 }
 
+func TestDeployContractFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args        []string
+		contract    any
+		newContract any
+	}{
+		{nil, nil, nil},
+		{[]string{"--contract", "2"}, float64(2), nil},
+		{[]string{"--new-contract"}, nil, true},
+	} {
+		h := newHarness(t)
+		h.login(config.File{Org: "personal", Project: "helpdesk"})
+		h.handle("/api/v1/orgs/personal/projects/helpdesk/prompts/support_reply/deployments", 201,
+			`{"revision":"v2026.12.08-1","contract":2,"environment":"staging"}`)
+
+		got := h.run(append([]string{"deploy", "support_reply", "--model", "m"}, tc.args...)...)
+		if got.code != 0 {
+			t.Fatalf("%v: exit = %d: %s", tc.args, got.code, got.stderr)
+		}
+		body := h.lastBody()
+		if body["contract"] != tc.contract || body["new_contract"] != tc.newContract {
+			t.Errorf("%v: body = %v", tc.args, body)
+		}
+		if !regexp.MustCompile(`Contract\s+v2\n`).MatchString(got.stdout) {
+			t.Errorf("%v: stdout = %s", tc.args, got.stdout)
+		}
+	}
+}
+
+func TestDeployRejectsBadContractFlagsBeforeHTTP(t *testing.T) {
+	for _, args := range [][]string{
+		{"--contract", "0"},
+		{"--contract", "-1"},
+		{"--contract", "two"},
+		{"--contract", "2", "--new-contract"},
+	} {
+		h := newHarness(t)
+		h.login(config.File{Org: "personal", Project: "helpdesk"})
+		got := h.run(append([]string{"deploy", "support_reply", "--model", "m"}, args...)...)
+		if got.code != 2 || len(h.requests) != 0 {
+			t.Errorf("%v = %+v, requests = %v", args, got, h.paths())
+		}
+	}
+}
+
 // ---- deployments and rollback ---------------------------------------------
+
+const deploymentsRoute = "/api/v1/orgs/personal/projects/helpdesk/prompts/support_reply/deployments"
+
+const contractsReply = `"contracts":[{"version":1,"retired_at":"2026-12-08T09:00:00Z"},{"version":2,"retired_at":null}]`
+
+func TestDeploymentsListShowsContractsAndRetirement(t *testing.T) {
+	h := newHarness(t)
+	h.login(config.File{Org: "personal", Project: "helpdesk"})
+	h.handle(deploymentsRoute, 200,
+		`{`+contractsReply+`,"deployments":[{"revision":"v2026.12.08-1","contract":2,"environment":"production"}]}`)
+
+	got := h.run("deployments", "list", "support_reply")
+	if got.code != 0 {
+		t.Fatalf("exit = %d: %s", got.code, got.stderr)
+	}
+	for _, want := range []string{`CONTRACT`, `production\s+v2\s`, `Retired contracts`, `v1\s+retired 2026-12-08 09:00Z`} {
+		if !regexp.MustCompile(want).MatchString(got.stdout) {
+			t.Errorf("stdout is missing %q:\n%s", want, got.stdout)
+		}
+	}
+
+	got = h.run("deployments", "list", "support_reply", "--contract", "2")
+	if got.code != 0 || strings.Contains(got.stdout, "Retired contracts") {
+		t.Errorf("filtered result = %+v", got)
+	}
+	if q := h.requests[len(h.requests)-1].Query; q != "contract=2" {
+		t.Errorf("query = %q", q)
+	}
+
+	got = h.run("deployments", "list", "support_reply", "--json")
+	if got.code != 0 || len(got.json(t)["contracts"].([]any)) != 2 {
+		t.Errorf("JSON result = %+v", got)
+	}
+}
+
+func TestDeploymentsHistoryMarksRetiredContracts(t *testing.T) {
+	h := newHarness(t)
+	h.login(config.File{Org: "personal", Project: "helpdesk"})
+	h.handleFunc(deploymentsRoute, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("environment") == "" {
+			io.WriteString(w, `{`+contractsReply+`,"deployments":[]}`)
+			return
+		}
+		io.WriteString(w, `{"deployments":[{"revision":"v2026.12.08-1","contract":1,"environment":"staging"}]}`)
+	})
+
+	got := h.run("deployments", "list", "support_reply", "--environment", "staging", "--contract", "1")
+	if got.code != 0 {
+		t.Fatalf("exit = %d: %s", got.code, got.stderr)
+	}
+	if !regexp.MustCompile(`staging\s+v1 \(retired\)\s+v2026\.12\.08-1`).MatchString(got.stdout) {
+		t.Errorf("stdout = %s", got.stdout)
+	}
+	if len(h.requests) != 2 || h.requests[0].Query != "contract=1&environment=staging" || h.requests[1].Query != "contract=1" {
+		t.Errorf("requests = %+v", h.requests)
+	}
+}
+
+func TestDeploymentsListRejectsBadContractBeforeHTTP(t *testing.T) {
+	h := newHarness(t)
+	h.login(config.File{Org: "personal", Project: "helpdesk"})
+	got := h.run("deployments", "list", "support_reply", "--contract", "0")
+	if got.code != 2 || len(h.requests) != 0 {
+		t.Errorf("result = %+v, requests = %v", got, h.paths())
+	}
+}
 
 func TestDeploymentsListLive(t *testing.T) {
 	h := newHarness(t)
@@ -1228,6 +1343,9 @@ func TestDeploymentsListHistory(t *testing.T) {
 	}
 	if h.requests[0].Query != "environment=staging" {
 		t.Errorf("query = %q", h.requests[0].Query)
+	}
+	if strings.Contains(got.stdout, "Retired contracts") {
+		t.Errorf("stdout = %q", got.stdout)
 	}
 }
 

@@ -18,32 +18,33 @@ prompton deploy support_reply --provider openrouter --model google/gemini-3.8-fl
 prompton api-keys issue --name 'Helpdesk server'
 ```
 
-Version 0.8.0 requires a server that accepts `variables` for prompt variable
-definitions and the readable resource fields documented below. It uses readable response references:
+Version 0.9.0 adds [application contract versioning](https://docs.prompton.ai/concepts#application-contract)
+(`--contract`, `--new-contract`, `prompt contract retire` and `reactivate`) and
+requires a server with application contracts. It uses readable response references:
 organization and project slugs, prompt keys, provider/model pairs, prompt version
 numbers, and deployment revisions. JSON output and saved identity metadata omit
 private resource IDs. Existing configuration files still load; select organizations
 by slug, name, or `personal`. SDK key metadata uses its name and prefix.
 
-See [CHANGELOG.md](CHANGELOG.md) for the 0.8.0 GitHub source release notes.
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ---
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.8.0/install.sh | PTN_VERSION=v0.8.0 sh
+curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.9.0/install.sh | PTN_VERSION=v0.9.0 sh
 ```
 
 This pins both the installer source and the release to the current stable CLI,
-`v0.8.0`. The script detects your OS and architecture, downloads the matching
+`v0.9.0`. The script detects your OS and architecture, downloads the matching
 release archive, **verifies its SHA-256 against the release checksums**, and
 installs to `/usr/local/bin` when that is writable or `~/.local/bin` otherwise.
 Override the install directory when needed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.8.0/install.sh | \
-  PTN_VERSION=v0.8.0 PTN_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.9.0/install.sh | \
+  PTN_VERSION=v0.9.0 PTN_INSTALL_DIR="$HOME/bin" sh
 ```
 
 When `PTN_VERSION` is omitted, `install.sh` resolves the latest stable GitHub
@@ -54,7 +55,7 @@ pre-release, rebuilt on every push to `main`.
 Source build route:
 
 ```sh
-git clone --branch v0.8.0 --depth 1 https://github.com/polimo-dev/prompton-cli.git
+git clone --branch v0.9.0 --depth 1 https://github.com/polimo-dev/prompton-cli.git
 cd prompton-cli
 make build
 mkdir -p "$HOME/bin"
@@ -70,7 +71,7 @@ put `prompton` on your `PATH`.
 ### Uninstall
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.8.0/uninstall.sh | sh
+curl -fsSL https://raw.githubusercontent.com/polimo-dev/prompton-cli/v0.9.0/uninstall.sh | sh
 ```
 
 Signs the CLI out (revoking the session token on the server), removes the `prompton` binary
@@ -241,12 +242,15 @@ prompton deploy support_reply \
 
 A revision is a pin, not a router: one model, its params, and one prompt
 version. Committing it makes it the live configuration for that
-(prompt, environment) pair.
+(prompt, contract, environment).
 
 - `--provider` defaults to `openrouter`.
 - `--model` takes the provider-native model name, such as `google/gemini-3.8-flash`.
 - `--version` takes a positive version number or the word `latest`.
   Omit `--version` to pin the newest committed prompt version.
+- `--contract N` picks the contract to deploy to; without it the revision goes to
+  contract 1. `--new-contract` starts the next one. See
+  [Contract versions](#contract-versions).
 - Promote an already-live staging revision with
   `prompton promote support_reply --environment production --source-environment staging --revision v2026.09.30-2`.
 
@@ -307,6 +311,38 @@ label. History is never rewritten.
 
 ---
 
+## Contract versions
+
+A contract is what a released app is written for: the variables it sends and the
+response it parses. Each contract of a prompt has its own live revision per
+environment, so an old and a new app release run side by side and neither needs
+two parsers. Wording, model, and parameter changes stay on the same contract.
+Once a contract is live in production, a breaking change to it is refused.
+
+```sh
+# 1. Deploy the breaking change as the next contract. Note the number it prints.
+prompton deploy support_reply --environment staging \
+  --model google/gemini-3.8-flash --new-contract
+
+# Later changes to it name the number; without --contract they go to contract 1.
+prompton deploy support_reply --environment staging \
+  --model google/gemini-3.8-flash --contract 2
+
+# 2. Update the app to request contract 2 only, then promote and release it.
+prompton promote support_reply --environment production \
+  --source-environment staging --revision v2026.12.08-1
+
+# 3. When nothing fetches contract 1 anymore, retire it.
+prompton prompt contract retire support_reply --contract 1
+```
+
+`--new-contract` creates another contract every time it succeeds, so check
+`prompton deployments list` before re-running it. Config fetches per contract are
+shown in the web app's Deployments tab. A retired contract answers `404` until
+`prompton prompt contract reactivate` brings it back.
+
+---
+
 ## Commands
 
 Every command accepts the global flags below.
@@ -335,6 +371,8 @@ Every command accepts the global flags below.
 | `prompton prompt list` | Every call site in the project |
 | `prompton prompt get <key>` | The prompt with its versions and live deployments |
 | `prompton prompt contract <key> [--candidate-file F] --json` | Read live, draft, and optional proposed response contracts without saving or deploying |
+| `prompton prompt contract retire <key> --contract N` | Stops serving contract N in every environment |
+| `prompton prompt contract reactivate <key> --contract N` | Serves a retired contract again |
 | `prompton prompt create <key> [--kind chat\|decision] [--name N] [--description D] [--variables-file F] [--default-params JSON] [--tags a,b]` | Creates a Chat or Decision prompt |
 | `prompton prompt update <key> [--name N] [--description D] [--tags a,b] [--variables-file F] [--default-params JSON]` | Changes only the fields given; variables and params are replaced, not merged |
 
@@ -355,8 +393,8 @@ Every command accepts the global flags below.
 
 | Command | What it does |
 |---|---|
-| `prompton deploy <prompt> --model M [--provider P] [--environment E] [--params JSON] [--provider-options JSON] [--version latest\|N]` | Commits a revision |
-| `prompton deployments list <prompt> [--environment E]` | Live revisions, or one environment's history |
+| `prompton deploy <prompt> --model M [--provider P] [--environment E] [--params JSON] [--provider-options JSON] [--version latest\|N] [--contract N \| --new-contract]` | Commits a revision |
+| `prompton deployments list <prompt> [--environment E] [--contract N]` | Live revisions per environment and contract, or one environment's history; retired contracts are marked |
 | `prompton promote <prompt> --environment E --source-environment E --revision vYYYY.MM.DD-N` | Promotes a source revision into a target environment |
 | `prompton rollback <prompt> --revision vYYYY.MM.DD-N [--environment E]` | Re-commits a past revision |
 
@@ -392,19 +430,20 @@ prompton prompt contract support_reply --json
 prompton prompt contract support_reply --candidate-file migration-candidate.json --json
 ```
 
-The result includes every live environment's pinned content and response contract,
-the effective draft, and response formats for Chat and Decision answers. A
+The result includes the pinned content and `response_contract` of every
+environment and active contract, `contracts` (with `live_in_production` and the
+`breaking_changes` the candidate or draft would bring), `next_contract`, the
+effective draft, and response formats for Chat and Decision answers. A
 candidate file is an unapplied preview: `{ "kind": "decision", "engine": "liquid",
 "decision": { "state": "{{input}}", "questions": { "is_bug": { "type": "noul",
 "instructions": "Is this a bug?" } } } }`. Chat candidates use `kind: "chat"` and
 `messages` instead. Use `--candidate-file -` for stdin. Inspection never changes a
 draft, creates a deployment, or calls a provider. It always prints JSON.
 
-Update the app to handle both live and proposed response contracts, test both,
-and finish rolling out every app instance and worker before applying the type
-change or deploying the new prompt. Parse each response with the same request's
-API and pinned questions; an SDK cache may briefly retain the old deployment.
-Keep both paths for rollback. Decision `noul` is a numeric probability, not a
+When `breaking_changes` is not empty, deploy with `--new-contract` and update the
+app to handle only the new contract, requesting it by number (see
+[Contract versions](#contract-versions)). Parse each response with the same
+request's API and pinned questions. Decision `noul` is a numeric probability, not a
 boolean; question names, types, choice labels, and score rubrics can change the
 application's response interpretation even when the prompt remains Decision.
 

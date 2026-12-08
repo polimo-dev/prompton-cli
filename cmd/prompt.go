@@ -132,7 +132,7 @@ func newPromptGetCommand(g *globals) *cobra.Command {
 			if len(prompt.Deployments) > 0 {
 				p.Info("")
 				p.Info("Live deployments:")
-				p.Table(deploymentHeaders(), deploymentRows(prompt.Deployments))
+				p.Table(deploymentHeaders(), deploymentRows(prompt.Deployments, nil))
 			}
 			return nil
 		},

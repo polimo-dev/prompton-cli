@@ -112,8 +112,9 @@ type Prompt struct {
 	Deployments     []Deployment     `json:"deployments,omitempty"`
 }
 
-// PromptContract preserves the complete inspection document, including dynamic
-// question names and provider response fields. RawMessage retains numeric state
+// PromptContract preserves the complete inspection document (contracts,
+// next_contract, draft, deployed, candidate and their response_contract), including
+// dynamic question names and provider response fields. RawMessage retains numeric state
 // values exactly rather than converting them through float64.
 type PromptContract map[string]json.RawMessage
 
@@ -275,6 +276,7 @@ type Deployment struct {
 	API             string         `json:"api,omitempty"`
 	RequestPath     string         `json:"request_path,omitempty"`
 	Revision        string         `json:"revision"`
+	Contract        int            `json:"contract,omitempty"`
 	Environment     string         `json:"environment"`
 	Provider        string         `json:"provider"`
 	Model           string         `json:"model"`
@@ -284,9 +286,24 @@ type Deployment struct {
 	CreatedAt       string         `json:"created_at"`
 }
 
+// ContractSummary is one application contract of a prompt: the variables and
+// response shape an app is written for. A retired contract is not served.
+type ContractSummary struct {
+	Version   int     `json:"version"`
+	RetiredAt *string `json:"retired_at"`
+}
+
+// DeploymentList is the payload of GET /prompts/:key/deployments. Contracts is
+// present only in the live listing, not in one environment's history.
+type DeploymentList struct {
+	Deployments []Deployment      `json:"deployments"`
+	Contracts   []ContractSummary `json:"contracts,omitempty"`
+}
+
 // CreateDeploymentRequest commits a new revision with readable resource
 // references. Omitting PromptVersion asks the server to pin the latest
-// committed compatible version.
+// committed compatible version. Omitting Contract deploys contract 1;
+// NewContract starts the next one and must not be combined with Contract.
 type CreateDeploymentRequest struct {
 	Environment     string         `json:"environment,omitempty"`
 	Provider        string         `json:"provider,omitempty"`
@@ -294,6 +311,8 @@ type CreateDeploymentRequest struct {
 	PromptVersion   int            `json:"prompt_version,omitempty"`
 	Params          map[string]any `json:"params,omitempty"`
 	ProviderOptions map[string]any `json:"provider_options,omitempty"`
+	Contract        int            `json:"contract,omitempty"`
+	NewContract     bool           `json:"new_contract,omitempty"`
 }
 
 // PromoteRequest promotes an existing source revision to another environment.
@@ -360,9 +379,6 @@ type promptsEnvelope struct {
 }
 type modelsEnvelope struct {
 	Models []Model `json:"models"`
-}
-type deploymentsEnvelope struct {
-	Deployments []Deployment `json:"deployments"`
 }
 type apiKeysEnvelope struct {
 	APIKeys []APIKey `json:"api_keys"`

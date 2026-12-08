@@ -8,7 +8,7 @@ import (
 )
 
 func TestInspectPromptContractPreservesUnknownAndNumericFields(t *testing.T) {
-	s := newStub(t, 200, `{"prompt_key":"reply","future":{"id":9007199254740993},"draft":{"contract":{"answers":{"custom":{"type":"score"}}}}}`)
+	s := newStub(t, 200, `{"prompt_key":"reply","future":{"id":9007199254740993},"draft":{"response_contract":{"answers":{"custom":{"type":"score"}}}}}`)
 	got, err := s.client("t").InspectPromptContract(ctx(), "personal", "helpdesk", "reply", nil)
 	if err != nil {
 		t.Fatal(err)

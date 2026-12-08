@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -312,18 +313,46 @@ func deploymentsPath(org, project, prompt string) string {
 	return promptsPath(org, project) + "/" + seg(prompt) + "/deployments"
 }
 
-// ListDeployments returns one live revision per environment. With environment
-// set it returns every revision of that environment instead, newest first.
-func (c *Client) ListDeployments(ctx context.Context, org, project, prompt, environment string) ([]Deployment, error) {
+// ListDeployments returns the live revision of every environment and active
+// contract, along with the prompt's contracts. With environment set it returns
+// every revision of that environment instead, newest first. A positive contract
+// narrows either form to that contract.
+func (c *Client) ListDeployments(ctx context.Context, org, project, prompt, environment string, contract int) (*DeploymentList, error) {
 	path := deploymentsPath(org, project, prompt)
+	query := url.Values{}
 	if environment != "" {
-		path += "?environment=" + url.QueryEscape(environment)
+		query.Set("environment", environment)
 	}
-	var out deploymentsEnvelope
+	if contract > 0 {
+		query.Set("contract", strconv.Itoa(contract))
+	}
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	var out DeploymentList
 	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
-	return out.Deployments, nil
+	return &out, nil
+}
+
+// RetireContract stops serving one contract of a prompt in every environment.
+func (c *Client) RetireContract(ctx context.Context, org, project, prompt string, version int) (*ContractSummary, error) {
+	return c.changeContract(ctx, org, project, prompt, version, "retire")
+}
+
+// ReactivateContract serves a retired contract again.
+func (c *Client) ReactivateContract(ctx context.Context, org, project, prompt string, version int) (*ContractSummary, error) {
+	return c.changeContract(ctx, org, project, prompt, version, "reactivate")
+}
+
+func (c *Client) changeContract(ctx context.Context, org, project, prompt string, version int, action string) (*ContractSummary, error) {
+	path := promptsPath(org, project) + "/" + seg(prompt) + "/contracts/" + strconv.Itoa(version) + "/" + action
+	var out ContractSummary
+	if err := c.do(ctx, http.MethodPost, path, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // CreateDeployment commits a new revision.

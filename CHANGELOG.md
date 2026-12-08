@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0 — 2026-12-09
+
+- Contract versions: `deploy --contract N` and `--new-contract`, `deployments list --contract N`, and `prompt contract retire|reactivate <key> --contract N`.
+- Deployment output and `prompt get` show each revision's contract; `deployments list` marks retired contracts. With `--json`, the live listing also returns `contracts`.
+- Tables from `deployments list` and `prompt get` gain a `CONTRACT` column after `ENVIRONMENT`; scripts should use `--json`.
+- `prompt contract` returns `response_contract` where the server previously returned `contract`.
+- Requires a server with application contracts. Do not use `--new-contract` against an older server: it ignores the flag and deploys over the live revision.
+
 ## 0.8.0 — 2026-10-14
 
 - Prompt variable definitions use `variables` throughout CLI requests and responses.
